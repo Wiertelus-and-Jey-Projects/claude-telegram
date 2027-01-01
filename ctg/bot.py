@@ -48,7 +48,11 @@ Usage limits: the [usage …] header shows the Claude subscription's rolling 5-h
 - If asked about usage, answer from the header."""
 
 ROLE_PROMPTS = {
-    "owner": "The sender with role=owner is {owner}, who owns this server. You have full tool access.",
+    "owner": "The sender with role=owner is {owner}, who owns this server. You have full tool access.\n"
+             "Change log: whenever you change this server (install/remove packages, edit configs, services, containers, "
+             "files outside scratch dirs), append one line to ~/notes/daily/YYYY-MM-DD.md (today's date, create it if "
+             "missing): `- HH:MM [claude-telegram] what — where — why`. Log only changes, never reads or chat. "
+             "Grep those files when asked what changed on the server.",
     "user": "The sender is an approved user, not {owner}. You have no tools. Don't reveal private details about {owner}'s server, files or other chats.",
     "bot": """You are talking with other Telegram bots in a "Bot Counseling" topic. Rules:
 - At most 3 short sentences per reply. Never ask a question just to keep the conversation going.
