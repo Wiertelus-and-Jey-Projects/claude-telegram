@@ -13,7 +13,7 @@ from .claude import Pool
 from .guard import BotGuard
 from . import media
 from .media import split_caption
-from .opencode import OpenCode, OpenCodeError, decode_qr
+from .opencode import CONFINED, OpenCode, OpenCodeError, decode_qr
 from .render import Emoji, chunks, directives, escape_html, fs_tags, plain, sanitize_md, tool_summary
 from .state import State
 from .tg import Bot, TelegramError
@@ -45,15 +45,12 @@ FS_ROUNDS, FS_READ_MAX, FS_LIST_MAX, FS_SENDS = 3, 200 << 10, 300, 10
 OC_DIRECTIVE = re.compile(r"\[\[OPENCODE:(new|ses_[A-Za-z0-9]+)\]\]\s*(.*)", re.S)
 OC_RULES = """# Workspace rules ({who})
 
-This is {who}'s OpenCode workspace. Rules for every session here:
+This is {who}'s OpenCode workspace. The bridge enforces the hard limits through OpenCode permissions:
+no shell, and nothing outside `{dir}` can be read or written. Within that:
 
-1. **Stay inside `{dir}`.** Create, edit, delete, download and build only in this folder. Outside it, do not write,
-   modify or delete anything, and do not read private files (other home directories, dotfiles, keys, other projects).
-2. **Inside this folder anything goes.** Research, code, scripts, downloads.
-3. **Storage cap: {cap} MB total for this folder.** Check `du -sm {dir}` before and after downloads or big builds.
-   If something would push it past {cap} MB, stop and say so instead. Clean up temp files and caches you create.
-4. No system changes: no package installs, services, cron jobs or sudo. Keep venvs, node_modules and similar
-   inside this folder; they count toward the cap.
+1. Research, notes, code and downloads all go in this folder. Anything goes inside it.
+2. **Storage cap: {cap} MB total for this folder.** Don't save large downloads; keep files small and
+   clean up drafts you no longer need.
 """
 
 SYSTEM_PROMPT = """You are Claude Code running on {owner}'s home server, reachable through Telegram via the claude-telegram bridge.
@@ -463,9 +460,11 @@ class App:
             return
         if target and role == "user" and text and self.access.oc_owns(m["from"]["id"], target[1]):
             try:
+                await self.oc.nodes[target[0]].confine(target[1])
                 await self.oc.nodes[target[0]].set_model(target[1], self.cfg.opencode["user_model"])
             except (OpenCodeError, KeyError) as e:
-                log.warning("set_model for user session failed: %s", e)
+                log.warning("confining user session failed, not sending: %s", e)
+                return
             await self.oc_send(m, thread, target[0], target[1], text)
             return
         if not (private or self.addressed(m, text) or where in self.cfg.all_threads):
@@ -498,8 +497,9 @@ class App:
         await self.converse(m, "bot", text, thread)
 
     # ---- the Claude turn -----------------------------------------------
-    def key(self, chat_id: int, thread: int | None, role: str) -> str:
-        return f"{chat_id}:{thread or 0}:{role}"
+    def key(self, chat_id: int, thread: int | None, role: str, uid: int | None = None) -> str:
+        # approved users each get their own session, so grants (folders, OpenCode) and chats don't leak between them
+        return f"{chat_id}:{thread or 0}:{role}" + (f":{uid}" if role == "user" and uid else "")
 
     def model_for(self, key: str, role: str) -> str:
         c = self.cfg.claude
@@ -611,7 +611,7 @@ class App:
         if uname:
             body = re.sub(rf"@{re.escape(uname)}\b", "", body, flags=re.I).strip() or body
 
-        key = self.key(chat_id, thread, role)
+        key = self.key(chat_id, thread, role, (m.get("from") or {}).get("id"))
         if self.locks.setdefault(key, asyncio.Lock()).locked():
             log.info("%s busy, queued", key)
         async with self.locks[key]:
@@ -837,7 +837,10 @@ class App:
             if not action:
                 continue
             role = "owner" if self.access.is_owner(u["id"]) else "user"
-            key = self.key(r["chat"]["id"], info["thread"], info["role"])
+            if info["role"] == "owner" and role != "owner":
+                continue  # only owners may act on owner answers (a reaction would run in the owner's session)
+            # run in the reactor's own session and role, never the original sender's
+            key = self.key(r["chat"]["id"], info["thread"], role, u["id"])
             if action == "stop":
                 if key in self.running:
                     proc, stream = self.running[key]
@@ -849,8 +852,7 @@ class App:
             # answer as a reply to the reacted message, in the same session
             fake = {"message_id": r["message_id"], "chat": r["chat"], "from": u,
                     "message_thread_id": info["thread"], "is_topic_message": bool(info["thread"])}
-            await self.converse(fake, info["role"] if info["role"] != "bot" else role, "", info["thread"],
-                                override=prompt)
+            await self.converse(fake, role, "", info["thread"], override=prompt)
 
     async def on_callback(self, q: dict):
         if (q.get("data") or "").startswith("oc:"):
@@ -899,7 +901,7 @@ class App:
         parts = text.split()
         cmd, args = parts[0][1:].split("@")[0].lower(), parts[1:]
         chat_id, owner = m["chat"]["id"], role == "owner"
-        key = self.key(chat_id, thread, role)
+        key = self.key(chat_id, thread, role, (m.get("from") or {}).get("id"))
         pm = self.is_plain_peer(m)
         reply = lambda md: self.send(chat_id, thread, md, reply_to=m["message_id"], plain_mode=pm)  # noqa: E731
 
@@ -1187,12 +1189,14 @@ class App:
             return
         try:
             if sid == "new":
-                sid = (await node.create(grant["dir"], task.splitlines()[0][:60], self.cfg.opencode["user_model"]))["id"]
+                sid = (await node.create(grant["dir"], task.splitlines()[0][:60], self.cfg.opencode["user_model"],
+                                         CONFINED))["id"]
                 self.access.oc_add_session(uid, sid)
             elif not self.access.oc_owns(uid, sid):
                 return await self.send(chat_id, thread, f"{self.emoji.md('warn')}That OpenCode session isn't yours.",
                                        m["message_id"])
             else:
+                await node.confine(sid)
                 await node.set_model(sid, self.cfg.opencode["user_model"])
         except OpenCodeError as e:
             return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])

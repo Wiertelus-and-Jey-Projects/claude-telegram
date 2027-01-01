@@ -28,6 +28,15 @@ class OpenCodeError(Exception):
     pass
 
 
+# Enforced by OpenCode itself (not by prompt text): no shell, nothing outside the session's folder.
+# Denied actions are removed from the model's tool list or rejected with permission.rejected.
+CONFINED = ([{"action": "*", "resource": "*", "effect": "deny"}]
+            + [{"action": a, "resource": "*", "effect": "allow"}
+               for a in ("read", "edit", "write", "glob", "grep", "list", "webfetch", "websearch", "question",
+                         "todowrite", "todoread")]
+            + [{"action": "external_directory", "resource": "*", "effect": "deny"}])
+
+
 def model_ref(spec: str) -> dict:
     """'provider/model[:variant]' -> OpenCode Model.Ref."""
     spec, _, variant = spec.partition(":")
@@ -70,11 +79,17 @@ class Node:
     async def projects(self) -> list[dict]:
         return await self.req("GET", "/api/project")
 
-    async def create(self, directory: str, title: str, model: str | None = None) -> dict:
+    async def create(self, directory: str, title: str, model: str | None = None,
+                     permissions: list[dict] | None = None) -> dict:
         body = {"title": title, "location": {"directory": directory}}
         if model:
             body["model"] = model_ref(model)
+        if permissions:
+            body["permissions"] = permissions
         return (await self.req("POST", "/api/session", json=body))["data"]
+
+    async def confine(self, sid: str):
+        return await self.req("PATCH", f"/api/session/{sid}", json={"permissions": CONFINED})
 
     async def set_model(self, sid: str, model: str):
         return await self.req("POST", f"/api/session/{sid}/model", json={"model": model_ref(model)})
