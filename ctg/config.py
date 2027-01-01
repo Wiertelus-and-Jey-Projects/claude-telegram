@@ -17,7 +17,7 @@ DEFAULTS = {
     "reactions": {"received": "👀", "tools": "👨‍💻", "writing": "✍", "done": "", "error": "🤯",
                   "limited": "😴", "ignored": "🙊", "actions": {}},
     "opencode": {"enabled": True, "binary": "opencode", "local_name": "server", "notify": "watched",
-                 "permissions": True},
+                 "permissions": True, "model": "claude-agent/sonnet", "user_model": "claude-agent/sonnet:low"},
     "emoji": {"status_pack": "AIActions", "thinking": 0, "tools": 40, "writing": 46, "packs": [],
               "claude_palette": 40},
 }

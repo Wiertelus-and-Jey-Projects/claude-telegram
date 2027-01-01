@@ -456,6 +456,10 @@ class App:
             await self.oc_send(m, thread, target[0], target[1], text)
             return
         if target and role == "user" and text and self.access.oc_owns(m["from"]["id"], target[1]):
+            try:
+                await self.oc.nodes[target[0]].set_model(target[1], self.cfg.opencode["user_model"])
+            except (OpenCodeError, KeyError) as e:
+                log.warning("set_model for user session failed: %s", e)
             await self.oc_send(m, thread, target[0], target[1], text)
             return
         if not (private or self.addressed(m, text) or where in self.cfg.all_threads):
@@ -994,7 +998,7 @@ class App:
             directory = rest[1] if len(rest) > 2 and rest[1].startswith("/") else None
             text = " ".join(rest[2:] if directory else rest[1:])
             try:
-                sid = (await node.create(directory or await node.home(), text[:60]))["id"]
+                sid = (await node.create(directory or await node.home(), text[:60], self.cfg.opencode["model"]))["id"]
             except OpenCodeError as e:
                 return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])
             return await self.oc_send(m, thread, name, sid, text)
@@ -1065,11 +1069,13 @@ class App:
             return
         try:
             if sid == "new":
-                sid = (await node.create(grant["dir"], task.splitlines()[0][:60]))["id"]
+                sid = (await node.create(grant["dir"], task.splitlines()[0][:60], self.cfg.opencode["user_model"]))["id"]
                 self.access.oc_add_session(uid, sid)
             elif not self.access.oc_owns(uid, sid):
                 return await self.send(chat_id, thread, f"{self.emoji.md('warn')}That OpenCode session isn't yours.",
                                        m["message_id"])
+            else:
+                await node.set_model(sid, self.cfg.opencode["user_model"])
         except OpenCodeError as e:
             return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])
         log.info("opencode task for %s in %s: %s", uid, grant["dir"], task[:120])

@@ -28,6 +28,13 @@ class OpenCodeError(Exception):
     pass
 
 
+def model_ref(spec: str) -> dict:
+    """'provider/model[:variant]' -> OpenCode Model.Ref."""
+    spec, _, variant = spec.partition(":")
+    provider, _, mid = spec.partition("/")
+    return {"providerID": provider, "id": mid, **({"variant": variant} if variant else {})}
+
+
 class Node:
     def __init__(self, name: str, url: str, token: str, session: aiohttp.ClientSession):
         self.name, self.url, self.token, self.http = name, url.rstrip("/"), token, session
@@ -63,8 +70,14 @@ class Node:
     async def projects(self) -> list[dict]:
         return await self.req("GET", "/api/project")
 
-    async def create(self, directory: str, title: str) -> dict:
-        return (await self.req("POST", "/api/session", json={"title": title, "location": {"directory": directory}}))["data"]
+    async def create(self, directory: str, title: str, model: str | None = None) -> dict:
+        body = {"title": title, "location": {"directory": directory}}
+        if model:
+            body["model"] = model_ref(model)
+        return (await self.req("POST", "/api/session", json=body))["data"]
+
+    async def set_model(self, sid: str, model: str):
+        return await self.req("POST", f"/api/session/{sid}/model", json={"model": model_ref(model)})
 
     async def prompt(self, sid: str, text: str):
         return await self.req("POST", f"/api/session/{sid}/prompt", json={"text": text})
@@ -226,6 +239,14 @@ class OpenCode:
 
 
 # ---- CLI for Claude ---------------------------------------------------------
+def _cli_model(root: Path) -> str:
+    try:
+        from .config import Config
+        return Config(root / "config.toml").opencode["model"]
+    except Exception:  # noqa: BLE001 - fall back to a paid Claude model, never the free tier
+        return "claude-agent/sonnet"
+
+
 async def _cli(argv: list[str]) -> int:
     root = Path(__file__).resolve().parent.parent
     state = json.loads((root / "data" / "state.json").read_text())
@@ -255,7 +276,7 @@ async def _cli(argv: list[str]) -> int:
             n, target, text = node(argv[1]), argv[2], " ".join(argv[3:])
             if target.startswith("new"):
                 directory = target.partition(":")[2] or await n.home()
-                target = (await n.create(directory, text[:60]))["id"]
+                target = (await n.create(directory, text[:60], _cli_model(root)))["id"]
             await n.prompt(target, text)
             print(f"sent to {argv[1]}/{target}; waiting…", flush=True)
             await n.wait(target)

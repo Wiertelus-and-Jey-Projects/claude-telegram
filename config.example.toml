@@ -90,6 +90,8 @@ binary = "opencode"
 local_name = "server"
 notify = "watched"                          # finished sessions to report: watched (ones you instructed) | all
 permissions = true                          # forward permission requests with Allow / Reject buttons
+model = "claude-agent/sonnet"               # model for sessions the bot starts (provider/model[:variant]); never a free tier
+user_model = "claude-agent/sonnet:low"      # model for sessions of users granted with /ocallow
 
 [emoji]
 # Premium (custom) emoji - the bot owner needs Telegram Premium.
