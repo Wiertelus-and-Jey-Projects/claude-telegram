@@ -1,0 +1,11 @@
+# secrets / runtime
+config.toml
+data/
+*.log
+
+# python
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/

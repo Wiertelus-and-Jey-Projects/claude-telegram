@@ -1,0 +1,95 @@
+# claude-telegram configuration. Copy to config.toml (setup.sh does this) and keep it private (chmod 600).
+# config.toml is the ONLY place the bot token is stored.
+
+[telegram]
+token = ""                                  # from @BotFather
+api_url = "http://localhost:8081"           # local telegram-bot-api server (or https://api.telegram.org)
+# Local-mode Bot API servers return absolute file paths inside their container.
+# Map container path -> host path so attachments are read straight from disk (no download).
+local_files = { "/var/lib/telegram-bot-api" = "/path/to/telegram-bot-api/data" }
+# If those files aren't readable by the bot's user (the server writes them as its own user, mode 750),
+# read them with `docker exec <container> cat` instead (the bot's user must be in the docker group).
+docker_container = "lastdancebot-telegram-bot-api-1"
+
+[access]
+# Everyone who isn't listed/approved is ignored completely (no reply, no reaction).
+# Owners manage the rest at runtime:  /allow <user_id>  /deny <user_id>  /group <chat_id>  /ungroup <chat_id>
+#   /counseling <topic_id> @bot1 @bot2   /uncounseling <topic_id>   /access
+owners = []                                 # Telegram user ids with full Claude Code access (tools)
+users = []                                  # pre-approved humans (chat only, no tools)
+chats = []                                  # pre-approved groups/supergroups (e.g. -1001234567890)
+respond_all_threads = []                    # "chat_id:thread_id" where approved humans don't need to mention the bot
+
+[bots]
+# Bot-to-bot talk only happens in counseling topics (see /counseling). Optional seed topic:
+enabled = true
+chat = 0                                    # chat id of a counseling topic
+thread = 0                                  # forum topic id inside that chat (0 = whole chat)
+allow = []                                  # bot usernames allowed there; empty = any bot
+max_exchanges = 6                           # replies to bots in a row without a human message, then pause
+cooldown = 20                               # seconds between replies to the same bot
+hourly_limit = 30                           # replies to bots per hour, all bots combined
+max_chars = 1200                            # hard cap on reply length to bots
+
+[claude]
+binary = "claude"
+workdir = "~"                               # cwd of Claude Code sessions
+model = ""                                  # owner model ("" = Claude Code default)
+guest_model = "sonnet"
+bot_model = "haiku"
+# Headless Claude Code can't ask for permission, so tools need a permission mode.
+# bypassPermissions = full access for owners. Use "acceptEdits"/"default" + owner_args allowlists to restrict.
+owner_permission_mode = "bypassPermissions"
+owner_args = []                             # extra CLI args for owner sessions, e.g. ["--allowedTools", "Bash(git:*)"]
+idle_timeout = 900                          # seconds an idle Claude process stays warm
+max_processes = 4
+system_prompt_extra = ""                    # appended to the built-in system prompt
+
+[usage]
+# Subscription limits (rolling 5h window + weekly), in percent. Sources: the rate_limit_event that
+# Claude Code streams, plus the OAuth usage endpoint polled with Claude Code's own credentials.
+credentials = "~/.claude/.credentials.json"
+poll_interval = 300                         # seconds between background usage polls
+economy_from = 75                           # 5h % at which Claude is told to be frugal (also if the week runs ahead of pace)
+pace_margin = 10                            # weekly % allowed ahead of linear pace before economy mode
+owner_max_5h = 100
+owner_max_week = 100
+guest_max_5h = 60
+guest_max_week = 70
+bot_max_5h = 50
+bot_max_week = 60
+bot_follow_pace = true                      # bots also stop while the week runs ahead of pace
+alerts = [50, 75, 90, 100]                  # notify owners when a window crosses these
+alert_chat = 0                              # 0 = first owner's private chat
+alert_thread = 0
+footer = "always"                           # usage line under replies: always | economy | never
+
+[reactions]
+received = "👀"
+tools = "👨‍💻"
+writing = "✍"
+done = ""                                   # "" removes the status reaction
+error = "🤯"
+limited = "😴"
+ignored = "🙊"
+
+# What a reaction on one of the bot's messages does (owners/users only).
+# "regenerate" and "stop" are built-ins, anything else is sent to Claude as a prompt.
+[reactions.actions]
+"👎" = "regenerate"
+"🤔" = "Explain that in more detail."
+"✍" = "Continue."
+"🤷" = "Say that again, simpler and shorter."
+
+[emoji]
+# Premium (custom) emoji - the bot owner needs Telegram Premium.
+# Status emoji (thinking / tools / writing / usage / warn / done / stop): an index into status_pack,
+# or a custom_emoji_id. Telegram recommends https://t.me/addemoji/AIActions for the Thinking block.
+status_pack = "AIActions"                   # with AIActions every Claude Code tool also gets its own icon
+thinking = 0
+tools = 40
+writing = 46
+# usage = 5368324170671202286
+# Packs whose emoji Claude may use in replies (needs real emoji tags per sticker), e.g. ["YourFavPack"].
+packs = []
+claude_palette = 40                         # max custom emoji offered to Claude (0 = none)
