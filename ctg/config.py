@@ -16,6 +16,8 @@ DEFAULTS = {
               "alerts": [50, 75, 90, 100], "alert_chat": 0, "alert_thread": 0, "footer": "always"},
     "reactions": {"received": "👀", "tools": "👨‍💻", "writing": "✍", "done": "", "error": "🤯",
                   "limited": "😴", "ignored": "🙊", "actions": {}},
+    "opencode": {"enabled": True, "binary": "opencode", "local_name": "server", "notify": "watched",
+                 "permissions": True},
     "emoji": {"status_pack": "AIActions", "thinking": 0, "tools": 40, "writing": 46, "packs": [],
               "claude_palette": 40},
 }
@@ -35,7 +37,7 @@ class Config:
         self.path = path
         self.tg, self.access, self.bots = raw["telegram"], raw["access"], raw["bots"]
         self.claude, self.usage = raw["claude"], raw["usage"]
-        self.reactions, self.emoji = raw["reactions"], raw["emoji"]
+        self.reactions, self.emoji, self.opencode = raw["reactions"], raw["emoji"], raw["opencode"]
         if not self.tg["token"]:
             raise SystemExit(f"telegram.token is empty in {path}")
         self.claude["workdir"] = os.path.expanduser(self.claude["workdir"])

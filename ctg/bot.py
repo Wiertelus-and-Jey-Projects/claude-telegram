@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import random
@@ -6,9 +7,10 @@ import re
 import time
 from pathlib import Path
 
-from .access import ANON_ADMIN, Access
+from .access import ANON_ADMIN, CHANNEL_BOT, Access
 from .claude import Pool
 from .guard import BotGuard
+from .opencode import OpenCode, OpenCodeError, decode_qr
 from .render import Emoji, chunks, directives, escape_html, plain, sanitize_md, tool_summary
 from .state import State
 from .tg import Bot, TelegramError
@@ -27,9 +29,11 @@ COMMANDS = [
     ("model", "Show or set the model: /model opus|sonnet|haiku|default"),
     ("bots", "Bot-to-bot chat: /bots on|off|reset"),
     ("access", "Approved users, groups and counseling topics"),
+    ("oc", "OpenCode machines: /oc · /oc <node> · /oc <node> <instruction>"),
+    ("pair", "Pair an OpenCode machine: /pair <name> <link> (or a QR photo)"),
     ("help", "What this bot does"),
 ]
-OWNER_COMMANDS = {"model", "bots", "access", "allow", "deny", "group", "ungroup", "counseling", "counceling",
+OWNER_COMMANDS = {"oc", "pair", "unpair", "model", "bots", "access", "allow", "deny", "group", "ungroup", "counseling", "counceling",
                   "uncounseling", "uncounceling"}
 
 SYSTEM_PROMPT = """You are Claude Code running on {owner}'s home server, reachable through Telegram via the claude-telegram bridge.
@@ -226,6 +230,10 @@ class App:
         self.sent: dict[tuple, dict] = {}              # (chat, msg) -> turn info, for reaction actions
         self.reacted: dict[tuple, str] = {}
         self.owner_name = "the owner"
+        self.tasks: set[asyncio.Task] = set()
+        self.oc = OpenCode(cfg, self.state)
+        self.oc_cb: dict[str, tuple] = {}              # short callback key -> action
+        self.oc_msgs: dict[tuple, tuple] = {}          # (chat, msg) -> (node, session) for reply-to-instruct
 
     # ---- lifecycle -----------------------------------------------------
     async def run(self):
@@ -243,6 +251,11 @@ class App:
             except TelegramError:
                 pass
         tasks = [asyncio.create_task(self.pool.reaper()), asyncio.create_task(self.poll_usage())]
+        if self.cfg.opencode["enabled"]:
+            self.oc.on_event = self.oc_event
+            self.oc.start(self.bot.session)
+            tasks.append(asyncio.create_task(
+                self.oc.auto_pair_local(self.cfg.opencode["local_name"], f"@{me.get('username')}")))
         try:
             await self.updates()
         finally:
@@ -264,7 +277,9 @@ class App:
                 continue
             for u in ups:
                 offset = u["update_id"] + 1
-                asyncio.create_task(self.dispatch(u))
+                t = asyncio.create_task(self.dispatch(u))
+                self.tasks.add(t)  # keep a reference so the task isn't garbage-collected mid-flight
+                t.add_done_callback(self.tasks.discard)
             if ups:
                 self.state.data["offset"] = offset
                 self.state.dirty()
@@ -329,20 +344,23 @@ class App:
         if rt and rt.get("from", {}).get("id") == me["id"]:
             return True
         for ent in m.get("entities") or m.get("caption_entities") or []:
-            seg = text[ent["offset"]:ent["offset"] + ent["length"]].lower()
-            if ent["type"] == "mention" and seg == f"@{uname}":
-                return True
             if ent["type"] == "text_mention" and ent.get("user", {}).get("id") == me["id"]:
                 return True
-        return False
+        # entity offsets are UTF-16 based; a plain substring check is simpler and just as reliable
+        return bool(uname) and re.search(rf"@{re.escape(uname)}\b", text, re.I) is not None
 
     def role_of(self, m: dict) -> str | None:
         u, chat = m.get("from") or {}, m["chat"]
         uid = u.get("id", 0)
-        if u.get("is_bot") and uid != ANON_ADMIN:
+        sc = m.get("sender_chat") or {}
+        if uid in (ANON_ADMIN, CHANNEL_BOT) or (sc and sc.get("id") != chat["id"] and u.get("is_bot")):
+            # posted as the group (anonymous admin) or as a channel: not a real bot
+            if sc.get("id") == chat["id"]:
+                # any admin can post anonymously, so this can't be trusted as the owner
+                return "user" if self.access.group_ok(chat["id"]) else None
+            return "user" if self.access.is_user(sc.get("id", 0)) else None
+        if u.get("is_bot"):
             return "bot"
-        if uid == ANON_ADMIN:  # anonymous admin of an approved group: treat as an approved user
-            return "user" if self.access.group_ok(chat["id"]) and m.get("sender_chat", {}).get("id") == chat["id"] else None
         if self.access.is_owner(uid):
             return "owner"
         if self.access.is_user(uid):
@@ -359,6 +377,8 @@ class App:
         thread = self.thread_of(m)
         where = Access.where(chat["id"], thread)
         role = self.role_of(m)
+        log.info("msg %s from %s (@%s) role=%s in %s: %r", m["message_id"], u.get("id"), u.get("username"),
+                 role, where, text[:60])
 
         if not private and not self.access.group_ok(chat["id"]):
             if role == "owner" and text.startswith("/group"):
@@ -377,6 +397,11 @@ class App:
 
         if role == "bot":
             await self.on_bot_message(m, text, thread, where)
+            return
+        rt = m.get("reply_to_message") or {}
+        target = self.oc_msgs.get((chat["id"], rt.get("message_id")))
+        if target and role == "owner" and text:
+            await self.oc_send(m, thread, target[0], target[1], text)
             return
         if not (private or self.addressed(m, text) or where in self.cfg.all_threads):
             return
@@ -420,6 +445,11 @@ class App:
                    f"Available (emoji=id): {pal}\n") if pal else ""
         sp = SYSTEM_PROMPT.format(owner=self.owner_name, palette=palette) + "\n\n" + \
             ROLE_PROMPTS[role].format(owner=self.owner_name)
+        if role == "owner" and self.oc.nodes:
+            py = f"{Path(__file__).resolve().parent.parent}/.venv/bin/python -m ctg.opencode"
+            sp += (f"\n\nPaired OpenCode machines: {', '.join(self.oc.nodes)}. Check in on them and hand out work with "
+                   f"`{py} list` · `sessions NODE` · `tell NODE SESSION_ID|new[:/abs/dir] TEXT` (waits, prints the reply)"
+                   f" · `read NODE SESSION_ID`. Their model usage may count against the same limits.")
         if self.cfg.claude["system_prompt_extra"]:
             sp += "\n\n" + self.cfg.claude["system_prompt_extra"]
         return sp
@@ -627,6 +657,8 @@ class App:
                                 override=prompt)
 
     async def on_callback(self, q: dict):
+        if (q.get("data") or "").startswith("oc:"):
+            return await self.oc_callback(q)
         if q.get("data") != "stop":
             return await self.bot.safe("answerCallbackQuery", callback_query_id=q["id"])
         msg = q.get("message") or {}
@@ -730,8 +762,210 @@ class App:
                 await reply(f"{self.emoji.md('done')}Counseling topic `{c_chat}:{c_thread or 0}` — bots: "
                             f"{', '.join(bots) or 'any bot'}. They must mention or reply to me; I pause after "
                             f"{self.cfg.bots['max_exchanges']} bot exchanges without a human.")
+        elif cmd == "pair" and owner:
+            name = args[0] if args and "://" not in args[0] else None
+            link = next((a for a in args if "://" in a), None)
+            if not link and self._has_attachment(m):
+                path = await self.attachment(m)
+                link = await decode_qr(path) if path and path.startswith("/") else None
+                if not link:
+                    return await reply("Couldn't read a pairing QR code from that image (needs `zbarimg`, package "
+                                       "`zbar`, on the server). Send the link instead.") or True
+            if not name or not link:
+                await reply("**Pair an OpenCode machine**\nOn the machine run `opencode pair --remote` (or plain "
+                            "`opencode pair` after `opencode service set hostname 0.0.0.0` on your LAN), then send:\n"
+                            "`/pair pc <link>` — or a photo/screenshot of its QR code with the caption `/pair pc`.\n"
+                            "Links work once and expire after 5 minutes.")
+            else:
+                try:
+                    node = await self.oc.pair(name.lower(), link, f"@{self.bot.me.get('username')}")
+                    info = await node.info()
+                    for k in [k for k, p in self.pool.procs.items() if not p.busy]:
+                        await self.pool.drop(k)  # idle sessions restart with the new node list in their prompt
+                    await reply(f"{self.emoji.md('done')}Paired **{name}** — {info.get('hostname')} "
+                                f"(OpenCode {info.get('version')}). Try /oc {name}")
+                except OpenCodeError as e:
+                    await reply(f"{self.emoji.md('warn')}{e}")
+        elif cmd == "unpair" and owner:
+            ok = bool(args) and await self.oc.unpair(args[0].lower())
+            await reply(f"{'Unpaired' if ok else 'Unknown node'} `{args[0] if args else ''}`.")
+        elif cmd == "oc" and owner:
+            await self.oc_command(m, thread, args)
         elif cmd in OWNER_COMMANDS:
             pass  # owner-only command from someone else: ignore silently
         else:
             return False
         return True
+
+    # ---- OpenCode ------------------------------------------------------
+    def _cb(self, *action) -> str:
+        key = f"oc:{len(self.oc_cb) % 100000:x}"
+        self.oc_cb[key] = action
+        if len(self.oc_cb) > 2000:
+            for k in list(self.oc_cb)[:1000]:
+                del self.oc_cb[k]
+        return key
+
+    async def oc_command(self, m: dict, thread: int | None, args: list[str]):
+        chat_id = m["chat"]["id"]
+        reply = lambda md, kb=None: self.bot.call(  # noqa: E731
+            "sendRichMessage", chat_id=chat_id, message_thread_id=thread, rich_message={"markdown": md},
+            reply_markup=kb, reply_parameters={"message_id": m["message_id"], "allow_sending_without_reply": True})
+        if not self.oc.nodes:
+            return await self.send(chat_id, thread, "No OpenCode machines paired yet. See /pair.", m["message_id"])
+        if not args:
+            md, kb = await self.oc_overview()
+            return await reply(md, kb)
+        name = args[0].lower()
+        if name not in self.oc.nodes:
+            return await self.send(chat_id, thread, f"Unknown node `{name}`. Paired: {', '.join(self.oc.nodes)}",
+                                   m["message_id"])
+        if len(args) == 1:
+            md, kb = await self.oc_sessions(name, chat_id)
+            return await reply(md, kb)
+        rest = args[1:]
+        if rest[0] == "new":
+            node = self.oc.nodes[name]
+            directory = rest[1] if len(rest) > 2 and rest[1].startswith("/") else None
+            text = " ".join(rest[2:] if directory else rest[1:])
+            try:
+                sid = (await node.create(directory or await node.home(), text[:60]))["id"]
+            except OpenCodeError as e:
+                return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])
+            return await self.oc_send(m, thread, name, sid, text)
+        sid = self.oc.data["targets"].get(f"{chat_id}:{name}")
+        if not sid:
+            try:
+                sessions = await self.oc.nodes[name].sessions(1)
+            except OpenCodeError as e:
+                return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])
+            if not sessions:
+                return await self.send(chat_id, thread, f"No sessions on {name}. Use `/oc {name} new <text>`.",
+                                       m["message_id"])
+            sid = sessions[0]["id"]
+        await self.oc_send(m, thread, name, sid, " ".join(rest))
+
+    async def oc_overview(self):
+        lines, kb = ["**OpenCode machines**"], []
+        for name, node in self.oc.nodes.items():
+            try:
+                info, act = await node.info(), await node.active()
+                lines.append(f"🟢 **{name}** — {info.get('hostname')} · v{info.get('version')} · "
+                             f"{len(act)} running")
+            except OpenCodeError:
+                lines.append(f"⚫ **{name}** — offline")
+            kb.append([{"text": f"{name}: sessions", "callback_data": self._cb("node", name)}])
+        lines.append("\n`/oc <node> <instruction>` sends to the selected (or latest) session, "
+                     "`/oc <node> new [/dir] <instruction>` starts one.")
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    async def oc_sessions(self, name: str, chat_id: int):
+        node = self.oc.nodes[name]
+        try:
+            sessions, act = await node.sessions(8), await node.active()
+        except OpenCodeError as e:
+            return f"{self.emoji.md('warn')}{e}", None
+        target = self.oc.data["targets"].get(f"{chat_id}:{name}")
+        lines, kb = [f"**{name}** sessions"], []
+        for s in sessions:
+            state = "🔄" if s["id"] in act else {"succeeded": "✅", "failed": "❌", "interrupted": "⏹"}.get(
+                s.get("outcome"), "💤")
+            title = (s.get("title") or s["id"])[:48]
+            mark = " 🎯" if s["id"] == target else ""
+            lines.append(f"{state} {title}{mark} · `{s.get('location', {}).get('directory', '')}`")
+            row = [{"text": f"{state} {title[:28]}", "callback_data": self._cb("target", name, s["id"], title)}]
+            if s["id"] in act:
+                row.append({"text": "⏹", "callback_data": self._cb("interrupt", name, s["id"])})
+            kb.append(row)
+        if not sessions:
+            lines.append("_no sessions yet_")
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    async def oc_send(self, m: dict, thread: int | None, name: str, sid: str, text: str):
+        chat_id = m["chat"]["id"]
+        try:
+            await self.oc.nodes[name].prompt(sid, text)
+        except OpenCodeError as e:
+            return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])
+        self.oc.data["targets"][f"{chat_id}:{name}"] = sid
+        self.oc.watch(name, sid, chat_id, thread, m["message_id"])
+        await self.react(chat_id, m["message_id"], self.cfg.reactions["tools"])
+
+    async def oc_event(self, node, ev: dict):
+        t, d = ev.get("type"), ev.get("data") or {}
+        owner = min(self.access.owners) if self.access.owners else 0
+        sid = d.get("sessionID")
+        if t == "permission.asked":
+            if not (self.cfg.opencode["permissions"] and owner):
+                return
+            res = ", ".join(d.get("resources") or [])[:300]
+            md = (f"{self.emoji.md('warn')}**{node.name}** asks permission: **{d.get('action')}**"
+                  + (f"\n`{res}`" if res else "") + (f"\n{d['message'][:500]}" if d.get("message") else ""))
+            kb = {"inline_keyboard": [[
+                {"text": "Allow once", "callback_data": self._cb("perm", node.name, sid, d["id"], "once")},
+                {"text": "Always", "callback_data": self._cb("perm", node.name, sid, d["id"], "always")},
+                {"text": "Reject", "callback_data": self._cb("perm", node.name, sid, d["id"], "reject")}]]}
+            chat = self.cfg.usage["alert_chat"] or owner
+            await self.bot.safe("sendRichMessage", chat_id=chat, message_thread_id=self.cfg.usage["alert_thread"] or None,
+                                rich_message={"markdown": md}, reply_markup=kb)
+            return
+        where = self.oc.data["watched"].pop(f"{node.name}/{sid}", None)
+        if where is None and not (self.cfg.opencode["notify"] == "all" and owner):
+            return
+        self.state.dirty()
+        chat_id, thread, reply_to = where or (owner, None, None)
+        icon = {"session.execution.succeeded": "✅", "session.execution.failed": "❌"}.get(t, "⏹")
+        try:
+            text = await node.last_reply(sid)
+        except OpenCodeError as e:
+            text = f"_(couldn't read the reply: {e})_"
+        err = d.get("error")
+        md = f"{icon} **{node.name}**\n\n{text or '_(no text reply)_'}"
+        if err:
+            md += f"\n\n`{json_short(err)}`"
+        msg = await self.send(chat_id, thread, md[:RICH_LIMIT], reply_to=reply_to)
+        if msg:
+            self.oc_msgs[(chat_id, msg["message_id"])] = (node.name, sid)
+            if reply_to:
+                await self.react(chat_id, reply_to, self.cfg.reactions["done"])
+
+    async def oc_callback(self, q: dict):
+        action = self.oc_cb.get(q["data"])
+        answer = lambda text=None: self.bot.safe("answerCallbackQuery", callback_query_id=q["id"], text=text)  # noqa: E731
+        if not action or not self.access.is_owner(q["from"]["id"]):
+            return await answer("Expired" if action is None else None)
+        msg = q.get("message") or {}
+        chat_id = msg.get("chat", {}).get("id")
+        kind, name = action[0], action[1]
+        node = self.oc.nodes.get(name)
+        if not node:
+            return await answer("Node not paired anymore")
+        try:
+            if kind == "node":
+                md, kb = await self.oc_sessions(name, chat_id)
+                await self.bot.safe("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
+                                    rich_message={"markdown": md}, reply_markup=kb)
+                await answer()
+            elif kind == "target":
+                self.oc.data["targets"][f"{chat_id}:{name}"] = action[2]
+                self.state.dirty()
+                thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+                sent = await self.send(chat_id, thread, f"🎯 **{name}** → {action[3]}\nReply to this message, or use "
+                                       f"`/oc {name} <instruction>`, to send it work.")
+                if sent:
+                    self.oc_msgs[(chat_id, sent["message_id"])] = (name, action[2])
+                await answer("Target set")
+            elif kind == "interrupt":
+                await answer("Stopped" if await node.interrupt(action[2]) else "Wasn't running")
+            elif kind == "perm":
+                await node.reply_permission(action[2], action[3], action[4])
+                await self.bot.safe("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
+                                    reply_markup={"inline_keyboard": [[{"text": f"→ {action[4]}",
+                                                                        "callback_data": "oc:done"}]]})
+                await answer(f"Replied: {action[4]}")
+        except OpenCodeError as e:
+            await answer(str(e)[:190])
+
+
+def json_short(o) -> str:
+    return json.dumps(o, ensure_ascii=False)[:300]

@@ -3,6 +3,7 @@ are managed with owner commands (/allow, /group, /counseling …) and persisted 
 Anyone else is ignored completely - no reply, no reaction."""
 
 ANON_ADMIN = 1087968824  # @GroupAnonymousBot
+CHANNEL_BOT = 136817688  # @Channel_Bot (messages sent "as a channel")
 
 
 class Access:

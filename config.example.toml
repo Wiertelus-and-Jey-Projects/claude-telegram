@@ -81,6 +81,15 @@ ignored = "🙊"
 "✍" = "Continue."
 "🤷" = "Say that again, simpler and shorter."
 
+[opencode]
+# Pair OpenCode (V2) machines so the bot can check in and hand out instructions (/pair, /oc).
+# The OpenCode service on this machine is paired automatically as `local_name`.
+enabled = true
+binary = "opencode"
+local_name = "server"
+notify = "watched"                          # finished sessions to report: watched (ones you instructed) | all
+permissions = true                          # forward permission requests with Allow / Reject buttons
+
 [emoji]
 # Premium (custom) emoji - the bot owner needs Telegram Premium.
 # Status emoji (thinking / tools / writing / usage / warn / done / stop): an index into status_pack,

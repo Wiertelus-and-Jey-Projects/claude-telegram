@@ -109,7 +109,7 @@ WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
 # a manually started instance would fight the service over getUpdates
-pkill -u "$RUN_USER" -f "$DIR/.venv/bin/python -m ctg$" 2>/dev/null || true
+pkill -u "$RUN_USER" -f "bin/python -m ctg$" 2>/dev/null || true
 sudo systemctl enable "$SERVICE" >/dev/null 2>&1
 sudo systemctl restart "$SERVICE"
 sleep 3
