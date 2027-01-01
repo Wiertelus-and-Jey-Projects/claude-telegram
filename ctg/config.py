@@ -5,7 +5,7 @@ from pathlib import Path
 DEFAULTS = {
     "telegram": {"token": "", "api_url": "http://localhost:8081", "local_files": {}, "docker_container": ""},
     "access": {"owners": [], "users": [], "chats": [], "respond_all_threads": []},
-    "bots": {"enabled": True, "chat": 0, "thread": 0, "allow": [], "max_exchanges": 6,
+    "bots": {"enabled": True, "chat": 0, "thread": 0, "allow": [], "plain": [], "max_exchanges": 6,
              "cooldown": 20, "hourly_limit": 30, "max_chars": 1200},
     "claude": {"binary": "claude", "workdir": "~", "model": "", "guest_model": "sonnet", "bot_model": "haiku",
                "owner_permission_mode": "bypassPermissions", "owner_args": [], "idle_timeout": 900,

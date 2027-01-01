@@ -26,6 +26,7 @@ enabled = true
 chat = 0                                    # chat id of a counseling topic
 thread = 0                                  # forum topic id inside that chat (0 = whole chat)
 allow = []                                  # bot usernames allowed there; empty = any bot
+plain = []                                  # user/bot ids or @usernames that need bare text only (no rich/drafts/buttons)
 max_exchanges = 6                           # replies to bots in a row without a human message, then pause
 cooldown = 20                               # seconds between replies to the same bot
 hourly_limit = 30                           # replies to bots per hour, all bots combined

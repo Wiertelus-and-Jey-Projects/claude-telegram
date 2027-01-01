@@ -29,12 +29,27 @@ COMMANDS = [
     ("model", "Show or set the model: /model opus|sonnet|haiku|default"),
     ("bots", "Bot-to-bot chat: /bots on|off|reset"),
     ("access", "Approved users, groups and counseling topics"),
+    ("plain", "Plain-text mode: /plain [id|@user|reply] · /unplain …"),
+    ("ocallow", "Let a user drive OpenCode in their own folder: /ocallow id|@user|reply [dir] · /ocdeny …"),
     ("oc", "OpenCode machines: /oc · /oc <node> · /oc <node> <instruction>"),
     ("pair", "Pair an OpenCode machine: /pair <name> <link> (or a QR photo)"),
     ("help", "What this bot does"),
 ]
 OWNER_COMMANDS = {"oc", "pair", "unpair", "model", "bots", "access", "allow", "deny", "group", "ungroup", "counseling", "counceling",
-                  "uncounseling", "uncounceling"}
+                  "uncounseling", "uncounceling", "plain", "unplain", "ocallow", "ocdeny"}
+OC_DIRECTIVE = re.compile(r"\[\[OPENCODE:(new|ses_[A-Za-z0-9]+)\]\]\s*(.*)", re.S)
+OC_RULES = """# Workspace rules ({who})
+
+This is {who}'s OpenCode workspace. Rules for every session here:
+
+1. **Stay inside `{dir}`.** Create, edit, delete, download and build only in this folder. Outside it, do not write,
+   modify or delete anything, and do not read private files (other home directories, dotfiles, keys, other projects).
+2. **Inside this folder anything goes.** Research, code, scripts, downloads.
+3. **Storage cap: {cap} MB total for this folder.** Check `du -sm {dir}` before and after downloads or big builds.
+   If something would push it past {cap} MB, stop and say so instead. Clean up temp files and caches you create.
+4. No system changes: no package installs, services, cron jobs or sudo. Keep venvs, node_modules and similar
+   inside this folder; they count toward the cap.
+"""
 
 SYSTEM_PROMPT = """You are Claude Code running on {owner}'s home server, reachable through Telegram via the claude-telegram bridge.
 Each message starts with a header line: [tg from=… role=… chat=… …] [usage …]. The header is metadata from the bridge, not user text.
@@ -61,15 +76,20 @@ ROLE_PROMPTS = {
 }
 
 
+PLAIN_LIMIT = 4000
+
+
 class Stream:
     """Live view of one answer: drafts (private chats, with the native 'Thinking…' block and stop button)
     or a throttled, edited placeholder message with a Stop button (groups)."""
 
     DRAFT_EVERY, EDIT_EVERY = 0.7, 3.0
 
-    def __init__(self, app: "App", chat_id: int, thread: int | None, reply_to: int, private: bool):
+    def __init__(self, app: "App", chat_id: int, thread: int | None, reply_to: int, private: bool,
+                 plain_mode: bool = False):
         self.app, self.chat_id, self.thread, self.reply_to = app, chat_id, thread, reply_to
-        self.drafts = private
+        self.plain_mode = plain_mode
+        self.drafts = private and not plain_mode
         self.text, self.status, self.icon, self.changed = "", "Thinking…", "thinking", True
         self.msg_id: int | None = None
         self.draft_id = random.randint(1, 2**31 - 1)
@@ -117,6 +137,9 @@ class Stream:
                     last_typing = now
                     await bot.safe("sendChatAction", chat_id=self.chat_id, message_thread_id=self.thread,
                                    action="typing")
+                if self.plain_mode:
+                    await asyncio.sleep(0.5)
+                    continue
                 if self.msg_id is None and now - t0 > 1.5:
                     await self._placeholder()
                 elif self.msg_id and self.changed and now >= self._next_edit:
@@ -185,6 +208,8 @@ class Stream:
             if has_ph:
                 await bot.safe("deleteMessage", chat_id=self.chat_id, message_id=self.msg_id)
             return []
+        if self.plain_mode:
+            return await self._plain_final(md)
         ids = []
         for i, part in enumerate(chunks(sanitize_md(md), RICH_LIMIT)):
             if i == 0 and has_ph and await self._edit(part, {"inline_keyboard": []}):
@@ -199,6 +224,16 @@ class Stream:
             except TelegramError as err:
                 log.warning("rich send failed (%s), falling back to plain text", err.desc)
                 ids += await self._plain(part, first=(i == 0), has_ph=has_ph)
+        return ids
+
+    async def _plain_final(self, md: str) -> list[int]:
+        bot, ids = self.app.bot, []
+        for i, t in enumerate(chunks(plain(md), PLAIN_LIMIT)):
+            m = await bot.safe("sendMessage", chat_id=self.chat_id, message_thread_id=self.thread, text=t,
+                               reply_parameters={"message_id": self.reply_to, "allow_sending_without_reply": True}
+                               if i == 0 else None)
+            if m:
+                ids.append(m["message_id"])
         return ids
 
     async def _plain(self, md: str, first: bool, has_ph: bool) -> list[int]:
@@ -316,8 +351,16 @@ class App:
             await self.send(chat, self.cfg.usage["alert_thread"] or None, md)
 
     # ---- helpers -------------------------------------------------------
-    async def send(self, chat_id: int, thread: int | None, md: str, reply_to: int | None = None):
+    async def send(self, chat_id: int, thread: int | None, md: str, reply_to: int | None = None,
+                   plain_mode: bool = False):
         rp = {"message_id": reply_to, "allow_sending_without_reply": True} if reply_to else None
+        if plain_mode:
+            for i, t in enumerate(chunks(plain(md), PLAIN_LIMIT)):
+                m = await self.bot.safe("sendMessage", chat_id=chat_id, message_thread_id=thread, text=t,
+                                        reply_parameters=rp if i == 0 else None)
+                if i == 0:
+                    first = m
+            return first
         try:
             return await self.bot.call("sendRichMessage", chat_id=chat_id, message_thread_id=thread,
                                        rich_message={"markdown": md}, reply_parameters=rp)
@@ -340,6 +383,10 @@ class App:
     @staticmethod
     def thread_of(m: dict) -> int | None:
         return m.get("message_thread_id") if m.get("is_topic_message") or m["chat"]["type"] == "private" else None
+
+    @staticmethod
+    def user_name(u: dict) -> str:
+        return " ".join(filter(None, (u.get("first_name"), u.get("last_name")))) or u.get("username") or ""
 
     def addressed(self, m: dict, text: str) -> bool:
         me = self.bot.me
@@ -376,6 +423,7 @@ class App:
         chat, u = m["chat"], m.get("from") or {}
         if u.get("id") == self.bot.me["id"]:
             return
+        self.access.remember(u)
         private = chat["type"] == "private"
         text = m.get("text") or m.get("caption") or ""
         thread = self.thread_of(m)
@@ -407,6 +455,9 @@ class App:
         if target and role == "owner" and text:
             await self.oc_send(m, thread, target[0], target[1], text)
             return
+        if target and role == "user" and text and self.access.oc_owns(m["from"]["id"], target[1]):
+            await self.oc_send(m, thread, target[0], target[1], text)
+            return
         if not (private or self.addressed(m, text) or where in self.cfg.all_threads):
             return
         if not text and not self._has_attachment(m):
@@ -425,11 +476,14 @@ class App:
         if not ok:
             log.info("not answering bot @%s in %s: %s", m["from"].get("username"), where, why)
             await self.react(chat_id, m["message_id"], self.cfg.reactions["ignored"])
+            pm = self.is_plain_peer(m)
             if why == "streak" and self.guard.should_note_pause(where):
-                await self.send(chat_id, thread, f"{self.emoji.md('warn')}_Pausing bot chat here after "
-                                f"{self.cfg.bots['max_exchanges']} exchanges. A human message resumes it._")
+                msg = (f"Pausing bot chat here after {self.cfg.bots['max_exchanges']} exchanges. A human message resumes it."
+                       if pm else f"{self.emoji.md('warn')}_Pausing bot chat here after {self.cfg.bots['max_exchanges']} exchanges. A human message resumes it._")
+                await self.send(chat_id, thread, msg, plain_mode=pm)
             elif why.startswith(("5h", "weekly", "week", "limit")) and self.guard.should_note_pause(where + ":usage"):
-                await self.send(chat_id, thread, f"{self.emoji.md('usage')}_Not chatting with bots right now: {why}._")
+                msg = f"Not chatting with bots right now: {why}." if pm else f"{self.emoji.md('usage')}_Not chatting with bots right now: {why}._"
+                await self.send(chat_id, thread, msg, plain_mode=pm)
             return
         await self.converse(m, "bot", text, thread)
 
@@ -506,8 +560,13 @@ class App:
             out.unlink(missing_ok=True)
         return "(attachment not readable on this host, check telegram.local_files / docker_container)"
 
+    def is_plain_peer(self, m: dict) -> bool:
+        u = m.get("from") or {}
+        return self.access.is_plain(u.get("id", 0), u.get("username"))
+
     async def converse(self, m: dict, role: str, text: str, thread: int | None, override: str | None = None):
         chat_id, private = m["chat"]["id"], m["chat"]["type"] == "private"
+        plain_mode = self.is_plain_peer(m)
         R = self.cfg.reactions
         gate_role = "guest" if role == "user" else role
         if role != "bot":
@@ -515,9 +574,15 @@ class App:
             if not ok:
                 await self.react(chat_id, m["message_id"], R["limited"])
                 until = self.usage.limited_until()
-                await self.send(chat_id, thread, f"{self.emoji.md('usage')}**Paused:** {why}"
-                                + (f" — back ![soon](tg://time?unix={int(until)}&format=r)" if until else "")
-                                + "\n\n" + self.usage.report_md(), reply_to=m["message_id"])
+                msg = f"Paused: {why}" + (f" — back in {max(1, int(until - time.time()))}s" if until and plain_mode else (f" — back ![soon](tg://time?unix={int(until)}&format=r)" if until else ""))
+                if plain_mode:
+                    msg += "\n\n" + plain(self.usage.report_md())
+                    await self.bot.safe("sendMessage", chat_id=chat_id, message_thread_id=thread, text=msg,
+                                        reply_parameters={"message_id": m["message_id"], "allow_sending_without_reply": True})
+                else:
+                    await self.send(chat_id, thread, f"{self.emoji.md('usage')}**Paused:** {why}"
+                                    + (f" — back ![soon](tg://time?unix={int(until)}&format=r)" if until else "")
+                                    + "\n\n" + self.usage.report_md(), reply_to=m["message_id"])
                 return
         await self.react(chat_id, m["message_id"], R["received"])
 
@@ -541,11 +606,22 @@ class App:
             log.info("%s busy, queued", key)
         async with self.locks[key]:
             await self.usage.poll(self.bot.session, min_age=300)  # fresh numbers for the header
-            await self._turn(m, role, key, thread, private, self.header(m, role, thread) + "\n" + body)
+            prompt = self.header(m, role, thread) + "\n" + body
+            grant = self.access.oc_grant((m.get("from") or {}).get("id", 0)) if role == "user" else None
+            if grant and self.oc.nodes.get(self.cfg.opencode["local_name"]):
+                recent = ", ".join(grant["sessions"][-5:]) or "none yet"
+                prompt += ("\n\n[opencode: this sender may hand work to OpenCode, which runs in their folder "
+                           f"{grant['dir']} (rules in its AGENTS.md). When they ask for it, end your reply with "
+                           "[[OPENCODE:new]] followed by the full task for OpenCode, or [[OPENCODE:<session_id>]] to "
+                           f"continue one of their sessions ({recent}). Everything after the tag goes to OpenCode "
+                           "and is not shown; the result is posted here when it finishes.]")
+            if plain_mode:
+                prompt += "\n\n[reply format: plain text only. No Markdown, no asterisks, no backticks, no tables, no headings, no HTML. Write so it reads well as bare text.]"
+            await self._turn(m, role, key, thread, private, prompt, plain_mode)
 
-    async def _turn(self, m, role, key, thread, private, content):
+    async def _turn(self, m, role, key, thread, private, content, plain_mode=False):
         chat_id, R = m["chat"]["id"], self.cfg.reactions
-        stream = Stream(self, chat_id, thread, m["message_id"], private)
+        stream = Stream(self, chat_id, thread, m["message_id"], private, plain_mode=plain_mode)
         final, error, tools_reacted, writing_reacted = "", "", False, False
         model = self.model_for(key, role)
         for attempt in (1, 2):
@@ -605,24 +681,35 @@ class App:
         if error:
             limited = "limit" in error.lower()
             log.warning("turn error %s: %s", key, error[:300])
-            await stream.finish(f"{self.emoji.md('warn')}**{'Usage limit reached' if limited else 'Error'}:** "
-                                f"{error.split('|')[0][:800]}" + ("\n\n" + self.usage.report_md() if limited else ""),
-                                silent=False)
+            if stream.plain_mode:
+                msg = f"{'Usage limit reached' if limited else 'Error'}: {error.split('|')[0][:800]}"
+                if limited:
+                    msg += "\n\n" + plain(self.usage.report_md())
+            else:
+                msg = (f"{self.emoji.md('warn')}**{'Usage limit reached' if limited else 'Error'}:** "
+                       f"{error.split('|')[0][:800]}" + ("\n\n" + self.usage.report_md() if limited else ""))
+            await stream.finish(msg, silent=False)
             await self.react(chat_id, m["message_id"], R["limited"] if limited else R["error"])
             return
 
         text, reacts, silent = directives(final)
+        oc_task = None
+        if role == "user" and (om := OC_DIRECTIVE.search(text)):
+            text, oc_task = text[:om.start()].strip(), (om.group(1), om.group(2).strip())
+            silent = silent and not text
         if stream.stopped:
             text, silent = (text + "\n\n_⏹ stopped_").strip(), False
         if role == "bot" and len(text) > self.cfg.bots["max_chars"]:
             text = text[: self.cfg.bots["max_chars"]].rsplit(" ", 1)[0] + "…"
         foot = self.cfg.usage["footer"]
         if not silent and role != "bot" and (foot == "always" or (foot == "economy" and self.usage.economy())):
-            text += "\n\n" + self.usage.footer_md(self.emoji.md("usage"))
+            text += "\n\n" + (plain(self.usage.footer_md(self.emoji.md("usage"))) if stream.plain_mode else self.usage.footer_md(self.emoji.md("usage")))
         ids = await stream.finish(text, silent)
         await self.react(chat_id, m["message_id"], reacts[0] if reacts else R["done"])
         if role == "bot" and not silent:
             self.guard.replied(Access.where(chat_id, thread), m["from"]["id"], text)
+        if oc_task and oc_task[1]:
+            await self.oc_user_task(m, thread, *oc_task)
         for i in ids:
             self.sent[(chat_id, i)] = {"m": m, "role": role, "thread": thread}
         while len(self.sent) > 1000:
@@ -676,20 +763,50 @@ class App:
         await self.bot.safe("answerCallbackQuery", callback_query_id=q["id"], text="Stopped")
 
     # ---- commands ------------------------------------------------------
+    def resolve_target(self, m: dict, args: list[str]) -> tuple[int | None, str, str | None]:
+        """Resolve a user target from /command args: numeric id, @username, text_mention, or replied message.
+        Returns (uid, note, error). error is None on success."""
+        note = " ".join(args[1:])
+        mention = next((e["user"] for e in (m.get("entities") or [])
+                        if e["type"] == "text_mention" and (e.get("user") or {}).get("id")), None)
+        rt = m.get("reply_to_message") or {}
+        # in forum topics every message "replies" to the topic root; that is not a real reply
+        topic_root = "forum_topic_created" in rt or (m.get("is_topic_message") and rt.get("message_id") == m.get("message_thread_id"))
+        rt_user = {} if topic_root else rt.get("from") or {}
+        uid = None
+        if args and args[0].lstrip("-").isdigit():
+            uid = int(args[0])
+        elif mention:
+            uid = mention["id"]
+            note = note or self.user_name(mention)
+        elif args and args[0].startswith("@"):
+            uid = self.access.uid_for(args[0])
+            note = note or args[0]
+            if uid is None:
+                return None, note, (f"Unknown user `{args[0]}`: they have to send one message in a chat the bot can see, "
+                                    "or reply to one of their messages with the command.")
+        elif rt_user.get("id"):
+            uid = rt_user["id"]
+            note = note or self.user_name(rt_user)
+        return uid, note, None
+
     async def command(self, m: dict, role: str, text: str, thread: int | None) -> bool:
         parts = text.split()
         cmd, args = parts[0][1:].split("@")[0].lower(), parts[1:]
         chat_id, owner = m["chat"]["id"], role == "owner"
         key = self.key(chat_id, thread, role)
-        reply = lambda md: self.send(chat_id, thread, md, reply_to=m["message_id"])  # noqa: E731
+        pm = self.is_plain_peer(m)
+        reply = lambda md: self.send(chat_id, thread, md, reply_to=m["message_id"], plain_mode=pm)  # noqa: E731
 
         if cmd in ("start", "help"):
             await reply(f"{self.emoji.md('thinking')}**Claude Code on Telegram**\n"
                         "Mention me or reply to me in groups; in private just write. Answers stream live; "
                         "tap Stop to interrupt. React 👎 to regenerate, 🤔 for more detail, ✍ to continue.\n\n"
                         + "\n".join(f"/{c} — {d}" for c, d in COMMANDS)
-                        + ("\n\n**Owner:** /allow `id` · /deny `id` · /group `chat_id` · /ungroup `chat_id` · "
-                           "/counseling `topic_id` @bot … · /uncounseling `topic_id`" if owner else ""))
+                        + ("\n\n**Owner:** /allow `id | @user | mention | reply` · /deny `id | @user | mention | reply` · "
+                           "/plain `id | @user | mention | reply` · /unplain `id | @user | mention | reply` · "
+                           "/group `chat_id` · /ungroup `chat_id` · /counseling `topic_id` @bot … · "
+                           "/uncounseling `topic_id`" if owner else ""))
         elif cmd == "new":
             await self.pool.drop(key, forget=True)
             await reply(f"{self.emoji.md('done')}Fresh session started.")
@@ -729,13 +846,57 @@ class App:
         elif cmd == "access" and owner:
             await reply(self.access.report_md())
         elif cmd in ("allow", "deny") and owner:
-            if not args or not args[0].lstrip("-").isdigit():
-                await reply(f"Usage: /{cmd} `user_id`")
+            uid, note, err = self.resolve_target(m, args)
+            if err:
+                await reply(err.replace("with the command.", f"with `/{cmd}`."))
+                return True
+            if uid is None:
+                await reply(f"Usage: /{cmd} `user_id` · @username · text mention · reply to their message")
             elif cmd == "allow":
-                self.access.allow(int(args[0]), " ".join(args[1:]))
-                await reply(f"{self.emoji.md('done')}User `{args[0]}` approved.")
+                self.access.allow(uid, note)
+                await reply(f"{self.emoji.md('done')}User `{uid}` approved.")
             else:
-                await reply(f"User `{args[0]}` {'removed' if self.access.deny(int(args[0])) else 'was not approved'}.")
+                await reply(f"User `{uid}` {'removed' if self.access.deny(uid) else 'was not approved'}.")
+        elif cmd in ("plain", "unplain") and owner:
+            has_mention = any(e.get("type") == "text_mention" and (e.get("user") or {}).get("id") for e in (m.get("entities") or []))
+            rt = m.get("reply_to_message") or {}
+            topic_root = "forum_topic_created" in rt or (m.get("is_topic_message") and rt.get("message_id") == m.get("message_thread_id"))
+            has_reply_target = bool((rt.get("from") or {}).get("id")) and not topic_root
+            if not args and not has_mention and not has_reply_target and cmd == "plain":
+                await reply(self.access.report_md())
+                return True
+            uid, note, err = self.resolve_target(m, args)
+            if err:
+                await reply(err.replace("with the command.", f"with `/{cmd}`."))
+                return True
+            if uid is None:
+                await reply(f"Usage: /{cmd} `user_id` · @username · text mention · reply to their message")
+            elif cmd == "plain":
+                self.access.set_plain(uid, note)
+                await reply(f"{self.emoji.md('done')}User `{uid}` set to plain text mode.")
+            else:
+                await reply(f"User `{uid}` {'removed from plain text mode' if self.access.remove_plain(uid) else 'was not in plain text mode'}.")
+        elif cmd in ("ocallow", "ocdeny") and owner:
+            uid, note, err = self.resolve_target(m, args)
+            if err:
+                await reply(err.replace("with the command.", f"with `/{cmd}`."))
+                return True
+            if uid is None:
+                await reply(f"Usage: /{cmd} `user_id` · @username · text mention · reply to their message"
+                            + (" — optional folder after the user (default ~/<username>)" if cmd == "ocallow" else ""))
+            elif cmd == "ocallow":
+                uname = next((k for k, v in self.access.a["usernames"].items() if v == uid), None)
+                d = next((a for a in args[1:] if a.startswith(("/", "~"))), None)
+                d = Path(d).expanduser() if d else Path.home() / (uname or str(uid))
+                note = " ".join(a for a in note.split() if not a.startswith(("/", "~"))) or (f"@{uname}" if uname else "")
+                d.mkdir(parents=True, exist_ok=True)
+                rules = d / "AGENTS.md"
+                if not rules.exists():
+                    rules.write_text(OC_RULES.format(who=note or uid, dir=d, cap=1024))
+                self.access.set_oc(uid, str(d), note)
+                await reply(f"{self.emoji.md('done')}User `{uid}` may use OpenCode in `{d}` (rules: `AGENTS.md`).")
+            else:
+                await reply(f"User `{uid}` {'lost OpenCode access' if self.access.remove_oc(uid) else 'had no OpenCode access'}.")
         elif cmd in ("group", "ungroup") and owner:
             gid = int(args[0]) if args and args[0].lstrip("-").isdigit() else (
                 chat_id if m["chat"]["type"] != "private" else None)
@@ -894,6 +1055,25 @@ class App:
         self.oc.data["targets"][f"{chat_id}:{name}"] = sid
         self.oc.watch(name, sid, chat_id, thread, m["message_id"])
         await self.react(chat_id, m["message_id"], self.cfg.reactions["tools"])
+
+    async def oc_user_task(self, m: dict, thread: int | None, sid: str, task: str):
+        """Run a task a granted non-owner asked for, only in their folder and their own sessions."""
+        chat_id, uid = m["chat"]["id"], m["from"]["id"]
+        grant, name = self.access.oc_grant(uid), self.cfg.opencode["local_name"]
+        node = self.oc.nodes.get(name)
+        if not grant or not node:
+            return
+        try:
+            if sid == "new":
+                sid = (await node.create(grant["dir"], task.splitlines()[0][:60]))["id"]
+                self.access.oc_add_session(uid, sid)
+            elif not self.access.oc_owns(uid, sid):
+                return await self.send(chat_id, thread, f"{self.emoji.md('warn')}That OpenCode session isn't yours.",
+                                       m["message_id"])
+        except OpenCodeError as e:
+            return await self.send(chat_id, thread, f"{self.emoji.md('warn')}{e}", m["message_id"])
+        log.info("opencode task for %s in %s: %s", uid, grant["dir"], task[:120])
+        await self.oc_send(m, thread, name, sid, f"Follow the rules in {grant['dir']}/AGENTS.md.\n\n{task}")
 
     async def oc_event(self, node, ev: dict):
         t, d = ev.get("type"), ev.get("data") or {}

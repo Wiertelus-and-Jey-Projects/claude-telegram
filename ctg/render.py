@@ -124,7 +124,35 @@ def sanitize_md(md: str) -> str:
 
 
 def plain(md: str) -> str:
-    return _CUSTOM.sub(lambda m: m.group(1), md)
+    """Convert rich/markdown text to bare text for clients that don't render it."""
+    s = _CUSTOM.sub(lambda m: m.group(1), md)
+    parts = _CODE.split(s)
+    for i in range(len(parts)):
+        if i % 2:  # code block or inline code
+            if parts[i].startswith("```"):
+                # ```lang\nbody``` -> body
+                body = parts[i][3:]
+                body = re.sub(r"^[^\n]*\n", "", body)  # drop optional language
+                if body.endswith("```"):
+                    body = body[:-3]
+                parts[i] = body.strip("\n")
+            else:
+                parts[i] = parts[i].strip("`")
+        else:
+            # strip common markdown markers but keep content
+            parts[i] = re.sub(r"^#{1,6}\s+", "", parts[i], flags=re.M)          # headings
+            parts[i] = re.sub(r"^>\s?", "", parts[i], flags=re.M)               # quotes
+            parts[i] = re.sub(r"\*\*(.+?)\*\*", r"\1", parts[i], flags=re.S)     # bold
+            parts[i] = re.sub(r"__(.+?)__", r"\1", parts[i], flags=re.S)
+            parts[i] = re.sub(r"~~(.+?)~~", r"\1", parts[i], flags=re.S)         # strike
+            parts[i] = re.sub(r"\|\|(.+?)\|\|", r"\1", parts[i], flags=re.S)     # spoiler
+            parts[i] = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", parts[i])      # italic
+            parts[i] = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", parts[i])
+            parts[i] = re.sub(r"^([ \t]*)[-*]\s+", r"\1- ", parts[i], flags=re.M) # bullets normalize
+            parts[i] = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", parts[i])  # links
+    out = "".join(parts).strip()
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out
 
 
 def escape_html(s: str) -> str:
