@@ -1,5 +1,6 @@
 """Minimal async Telegram Bot API client: one pooled connection, raw methods, no models."""
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -78,22 +79,35 @@ class Bot:
                 async for chunk in r.content.iter_chunked(1 << 16):
                     f.write(chunk)
 
-    async def send_document(self, chat_id: int, thread: int | None, path: str, reply_to: int | None = None):
-        """Upload a file from disk as a document, streamed (multipart) so it never sits in memory."""
+    async def send_document(self, chat_id: int, thread: int | None, path: str, reply_to: int | None = None,
+                            caption: str | None = None):
+        return await self.send_file(chat_id, thread, path, reply_to, caption)
+
+    async def send_file(self, chat_id: int, thread: int | None, path: str, reply_to: int | None = None,
+                        caption: str | None = None, method: str = "sendDocument", field: str = "document",
+                        params: dict | None = None, thumb: str | None = None):
+        """Upload a file from disk, streamed (multipart) so it never sits in memory. `params` are extra form fields
+        (title, duration, ...), `thumb` an optional JPEG path sent as `thumbnail`."""
         form = aiohttp.FormData()
         form.add_field("chat_id", str(chat_id))
         if thread:
             form.add_field("message_thread_id", str(thread))
         if reply_to:
             form.add_field("reply_parameters", json.dumps({"message_id": reply_to, "allow_sending_without_reply": True}))
+        if caption:
+            form.add_field("caption", caption)
+        for k, v in (params or {}).items():
+            form.add_field(k, str(v))
         try:
-            with open(path, "rb") as f:
-                form.add_field("document", f, filename=os.path.basename(path), content_type="application/octet-stream")
-                async with self.session.post(self.base + "sendDocument", data=form,
+            with open(path, "rb") as f, (open(thumb, "rb") if thumb else contextlib.nullcontext()) as t:
+                form.add_field(field, f, filename=os.path.basename(path), content_type="application/octet-stream")
+                if t:
+                    form.add_field("thumbnail", t, filename="thumb.jpg", content_type="image/jpeg")
+                async with self.session.post(self.base + method, data=form,
                                              timeout=aiohttp.ClientTimeout(total=None, sock_connect=30)) as r:
                     data = await r.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-            raise TelegramError("sendDocument", 0, self._redact(str(e) or type(e).__name__)) from None
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+            raise TelegramError(method, 0, self._redact(str(e) or type(e).__name__)) from None
         if not data.get("ok"):
-            raise TelegramError("sendDocument", data.get("error_code", 0), data.get("description", ""))
+            raise TelegramError(method, data.get("error_code", 0), data.get("description", ""))
         return data["result"]

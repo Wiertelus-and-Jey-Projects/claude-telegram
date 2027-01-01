@@ -4,12 +4,15 @@ import logging
 import os
 import random
 import re
+import tempfile
 import time
 from pathlib import Path
 
 from .access import ANON_ADMIN, CHANNEL_BOT, Access, fs_resolve
 from .claude import Pool
 from .guard import BotGuard
+from . import media
+from .media import split_caption
 from .opencode import OpenCode, OpenCodeError, decode_qr
 from .render import Emoji, chunks, directives, escape_html, fs_tags, plain, sanitize_md, tool_summary
 from .state import State
@@ -70,7 +73,7 @@ ROLE_PROMPTS = {
              "files outside scratch dirs), append one line to ~/notes/daily/YYYY-MM-DD.md (today's date, create it if "
              "missing): `- HH:MM [claude-telegram] what — where — why`. Log only changes, never reads or chat. "
              "Grep those files when asked what changed on the server. To send a file from the server to this chat, write "
-             "[[SEND_FILE:/abs/path]] in your reply (several allowed, up to {limit}); the bridge uploads it.",
+             "[[SEND_FILE:/abs/path]] in your reply, or [[SEND_FILE:/abs/path | caption text]] to add a caption (several allowed, up to {limit}); the bridge uploads it as audio, video, photo, animation or document depending on the type.",
     "user": "The sender is an approved user, not {owner}. You have no tools. Don't reveal private details about {owner}'s server, files or other chats.",
     "bot": """You are talking with other Telegram bots in a "Bot Counseling" topic. Rules:
 - At most 3 short sentences per reply. Never ask a question just to keep the conversation going.
@@ -627,7 +630,8 @@ class App:
                 prompt += ("\n\n[files: this sender may browse and read these folders: " + ", ".join(roots) + ". You have no "
                            "file tools. End your reply with [[FS_LIST:/abs/dir]] or [[FS_READ:/abs/file]] (text, max 200 KB) "
                            f"and the bridge sends you the result as the next message (up to {FS_ROUNDS} rounds). To send a "
-                           f"file to this chat write [[SEND_FILE:/abs/path]] (max {self.bot.max_upload >> 20} MB). Only paths "
+                           f"file to this chat write [[SEND_FILE:/abs/path]] or [[SEND_FILE:/abs/path | caption text]] (max {self.bot.max_upload >> 20} MB; "
+                           "audio, video and images are sent as such). Only paths "
                            "inside those folders work; the tags are not shown to the user.]")
             if plain_mode:
                 prompt += "\n\n[reply format: plain text only. No Markdown, no asterisks, no backticks, no tables, no headings, no HTML. Write so it reads well as bare text.]"
@@ -679,7 +683,7 @@ class App:
             self.guard.replied(Access.where(chat_id, thread), m["from"]["id"], text)
         if oc_task and oc_task[1]:
             await self.oc_user_task(m, thread, *oc_task)
-        sends = [p for op, p in tags if op == "SEND_FILE"][:FS_SENDS]
+        sends = [split_caption(p) for op, p in tags if op == "SEND_FILE"][:FS_SENDS]
         if sends and role != "bot" and not stream.stopped:  # bots' directives are ignored
             await self.send_files(m, role, thread, sends, roots)
         for i in ids:
@@ -783,9 +787,21 @@ class App:
         except OSError as e:
             return f"{op} {path}: {e.strerror or e}"
 
-    async def send_files(self, m: dict, role: str, thread: int | None, paths: list[str], roots: list[str]):
+    async def upload(self, chat_id: int, thread: int | None, real: str, reply_to: int | None, caption: str):
+        """Send with the method that fits the file type; if Telegram rejects it, retry once as a plain document."""
+        with tempfile.TemporaryDirectory(prefix="ctg-media-") as tmp:
+            pl = await media.plan(real, tmp)
+            try:
+                await self.bot.send_file(chat_id, thread, real, reply_to, caption, pl.method, pl.field, pl.params, pl.thumb)
+            except TelegramError as e:
+                if pl.method == "sendDocument":
+                    raise
+                log.warning("%s failed (%s), retrying as document", pl.method, e)
+                await self.bot.send_file(chat_id, thread, real, reply_to, caption)
+
+    async def send_files(self, m: dict, role: str, thread: int | None, sends: list[tuple[str, str]], roots: list[str]):
         chat_id, errs = m["chat"]["id"], []
-        for i, p in enumerate(dict.fromkeys(paths)):
+        for i, (p, caption) in enumerate(dict(sends).items()):  # (path, caption); later duplicates win
             real = self.fs_path(p, None if role == "owner" else roots)
             name = os.path.basename(p) or p
             try:
@@ -797,7 +813,7 @@ class App:
                     errs.append(f"`{name}`: too big ({size >> 20} MB, limit {self.bot.max_upload >> 20} MB)")
                 else:
                     await self.bot.safe("sendChatAction", chat_id=chat_id, message_thread_id=thread, action="upload_document")
-                    await self.bot.send_document(chat_id, thread, real, m["message_id"] if i == 0 else None)
+                    await self.upload(chat_id, thread, real, m["message_id"] if i == 0 else None, caption)
             except (TelegramError, OSError) as e:
                 errs.append(f"`{name}`: upload failed ({getattr(e, 'desc', None) or e})")
         if errs:
