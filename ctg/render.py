@@ -190,6 +190,14 @@ def directives(text: str) -> tuple[str, list[str], bool]:
     return text, reacts, silent or not text
 
 
+FS_TAG = re.compile(r"\[\[(FS_LIST|FS_READ|SEND_FILE):\s*([^\]]+?)\s*\]\]")
+
+
+def fs_tags(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split file directives ([[FS_LIST:/dir]], [[FS_READ:/file]], [[SEND_FILE:/file]]) from the visible text."""
+    return FS_TAG.sub("", text).strip(), FS_TAG.findall(text)
+
+
 def tool_summary(name: str, inp: dict) -> str:
     for k in ("description", "command", "file_path", "pattern", "url", "query", "prompt", "path"):
         v = inp.get(k)

@@ -1,9 +1,26 @@
 """Who may talk to the bot. Owners come from config; approved users, groups and counseling topics
 are managed with owner commands (/allow, /group, /counseling …) and persisted in the state file.
 Anyone else is ignored completely - no reply, no reaction."""
+import os
 
 ANON_ADMIN = 1087968824  # @GroupAnonymousBot
 CHANNEL_BOT = 136817688  # @Channel_Bot (messages sent "as a channel")
+
+
+def fs_resolve(path: str, roots: list[str] | None) -> str | None:
+    """Real path of `path` if it is absolute, has no `..` and (when roots is given) lies inside one of them.
+    Symlinks are resolved first, so a link pointing out of a folder is rejected. roots=None: any location."""
+    if not isinstance(path, str) or not path or "\0" in path or not os.path.isabs(path) or ".." in path.split("/"):
+        return None
+    real = os.path.realpath(path)
+    if roots is None:
+        return real
+    for r in roots:
+        if os.path.realpath(r) != r:  # a granted folder that was swapped for a symlink/moved: no longer trusted
+            continue
+        if real == r or real.startswith(r.rstrip("/") + "/"):
+            return real
+    return None
 
 
 class Access:
@@ -16,6 +33,7 @@ class Access:
         a.setdefault("counseling", {})
         a.setdefault("usernames", {})
         a.setdefault("plain", {})
+        a.setdefault("fs", {})  # "u:<uid>" | "c:<chat_id>" -> [real folder, ...]
         a.setdefault("opencode", {})  # uid -> {"dir", "note", "sessions": [sid, ...]}
         # seed from config (config entries can't be removed by commands, only added to)
         for uid in cfg.users:
@@ -123,6 +141,27 @@ class Access:
             g["sessions"] = (g["sessions"] + [sid])[-20:]
             self.state.dirty()
 
+    # ---- folder grants (read/send files bot-side, sessions stay tool-less) ----
+    def fs_grant(self, scope: str, path: str):
+        if path not in self.a["fs"].setdefault(scope, []):
+            self.a["fs"][scope].append(path)
+            self.state.dirty()
+
+    def fs_revoke(self, scope: str, path: str) -> bool:
+        paths = self.a["fs"].get(scope, [])
+        ok = path in paths
+        if ok:
+            paths.remove(path)
+            if not paths:
+                del self.a["fs"][scope]
+            self.state.dirty()
+        return ok
+
+    def fs_roots(self, uid: int, chat_id: int) -> list[str]:
+        """Folders this sender may use here: their own grants plus those of the current chat."""
+        u = [] if uid in (ANON_ADMIN, CHANNEL_BOT) else self.a["fs"].get(f"u:{uid}", [])
+        return list(dict.fromkeys(u + self.a["fs"].get(f"c:{chat_id}", [])))
+
     # ---- owner commands ------------------------------------------------
     def allow(self, uid: int, note: str = ""):
         self.a["users"][str(uid)] = note or "approved"
@@ -166,4 +205,6 @@ class Access:
         lines.append("Plain text: " + (", ".join(plain) or "—"))
         lines.append("OpenCode: " + (", ".join(f"`{u}` ({g.get('note')}) → `{g['dir']}`"
                                                 for u, g in self.a["opencode"].items()) or "—"))
+        lines.append("Folders: " + (", ".join(f"`{k}` → {', '.join(f'`{p}`' for p in v)}"
+                                              for k, v in self.a["fs"].items()) or "—"))
         return "\n".join(lines)

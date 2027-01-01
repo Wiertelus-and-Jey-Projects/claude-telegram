@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import os
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -21,6 +23,8 @@ class Bot:
         self.file_base = f"{api_url.rstrip('/')}/file/bot{token}/"
         self.session: aiohttp.ClientSession | None = None
         self.me: dict = {}
+        # the local Bot API server takes 2000 MB uploads, the cloud API only 50 MB
+        self.max_upload = (50 if urlparse(api_url).hostname == "api.telegram.org" else 2000) << 20
 
     async def start(self):
         self.session = aiohttp.ClientSession(
@@ -73,3 +77,23 @@ class Bot:
             with open(dest, "wb") as f:
                 async for chunk in r.content.iter_chunked(1 << 16):
                     f.write(chunk)
+
+    async def send_document(self, chat_id: int, thread: int | None, path: str, reply_to: int | None = None):
+        """Upload a file from disk as a document, streamed (multipart) so it never sits in memory."""
+        form = aiohttp.FormData()
+        form.add_field("chat_id", str(chat_id))
+        if thread:
+            form.add_field("message_thread_id", str(thread))
+        if reply_to:
+            form.add_field("reply_parameters", json.dumps({"message_id": reply_to, "allow_sending_without_reply": True}))
+        try:
+            with open(path, "rb") as f:
+                form.add_field("document", f, filename=os.path.basename(path), content_type="application/octet-stream")
+                async with self.session.post(self.base + "sendDocument", data=form,
+                                             timeout=aiohttp.ClientTimeout(total=None, sock_connect=30)) as r:
+                    data = await r.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            raise TelegramError("sendDocument", 0, self._redact(str(e) or type(e).__name__)) from None
+        if not data.get("ok"):
+            raise TelegramError("sendDocument", data.get("error_code", 0), data.get("description", ""))
+        return data["result"]
